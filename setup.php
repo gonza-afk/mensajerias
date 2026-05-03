@@ -27,6 +27,9 @@ $admin->close();
 // Carga la conexion principal a la base de datos.
 require_once "conexion.php";
 
+// Column to save the text of each message.
+$columnaTextoMensaje = "contenido";
+
 // Guarda las consultas SQL necesarias para crear las tablas del sistema.
 $consultas = [
     "CREATE TABLE IF NOT EXISTS usuarios_chat (
@@ -48,11 +51,23 @@ $consultas = [
         FOREIGN KEY (usuario_dos_id) REFERENCES usuarios_chat(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
+    "CREATE TABLE IF NOT EXISTS hidden_conversations (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        conversacion_id INT NOT NULL,
+        usuario_id INT NOT NULL,
+        ocultado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        reactivado_en TIMESTAMP NULL,
+        visible_desde_mensaje_id INT DEFAULT 0,
+        UNIQUE KEY ocultacion_unica (conversacion_id, usuario_id),
+        FOREIGN KEY (conversacion_id) REFERENCES conversaciones(id) ON DELETE CASCADE,
+        FOREIGN KEY (usuario_id) REFERENCES usuarios_chat(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+
     "CREATE TABLE IF NOT EXISTS mensajes (
         id INT AUTO_INCREMENT PRIMARY KEY,
         conversacion_id INT NOT NULL,
         remitente_id INT NOT NULL,
-        `contenido` TEXT NULL,
+        `$columnaTextoMensaje` TEXT NULL,
         archivo_nombre VARCHAR(255) NULL,
         archivo_ruta VARCHAR(255) NULL,
         archivo_mime VARCHAR(120) NULL,
@@ -80,7 +95,9 @@ $migraciones = [
     "ALTER TABLE mensajes ADD COLUMN archivo_ruta VARCHAR(255) NULL",
     "ALTER TABLE mensajes ADD COLUMN archivo_mime VARCHAR(120) NULL",
     "ALTER TABLE mensajes ADD COLUMN archivo_tipo VARCHAR(20) NULL",
-    "ALTER TABLE mensajes ADD COLUMN archivo_tamano BIGINT NULL"
+    "ALTER TABLE mensajes ADD COLUMN archivo_tamano BIGINT NULL",
+    "ALTER TABLE hidden_conversations ADD COLUMN reactivado_en TIMESTAMP NULL",
+    "ALTER TABLE hidden_conversations ADD COLUMN visible_desde_mensaje_id INT DEFAULT 0"
 ];
 
 // Ejecuta migraciones tolerando errores de columna existente para que setup.php sea reutilizable.

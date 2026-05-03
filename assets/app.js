@@ -5,6 +5,7 @@ const estado = {
     intervalo: null,
     adjuntoUrl: null,
     ultimoMensajeId: null,
+    firmaMensajes: "",
     tema: localStorage.getItem("temaMensajeria") || "claro"
 };
 
@@ -119,10 +120,32 @@ function pintarSesion() {
     }
 }
 
+// Limpia el chat activo para que una cuenta nueva no herede la posicion ni conversacion anterior.
+function reiniciarPanelChat() {
+    estado.chatActivo = null;
+    estado.ultimoMensajeId = null;
+    estado.firmaMensajes = "";
+    limpiarAdjunto();
+
+    ui.chatTitle.textContent = "Selecciona un chat";
+    ui.chatSubtitle.textContent = "Abre una conversacion para ver el historial.";
+    ui.messages.innerHTML = "<div class='empty-state'><strong>Sin chat activo</strong><span>Busca un correo o selecciona una conversacion existente.</span></div>";
+    ui.messages.scrollTop = 0;
+    ui.messageInput.value = "";
+    ui.messageInput.disabled = true;
+    ui.sendBtn.disabled = true;
+    ui.attachBtn.disabled = true;
+    ui.deleteChatBtn.classList.add("hidden");
+    ui.chatList.innerHTML = "";
+    ui.searchResults.innerHTML = "";
+    ui.emailSearch.value = "";
+}
+
 // Carga la sesion actual al abrir la pagina.
 async function cargarSesion() {
     const res = await get("sesion");
     estado.usuario = res.datos.autenticado ? res.datos : null;
+    reiniciarPanelChat();
     pintarSesion();
 
     if (estado.usuario) {
@@ -133,8 +156,13 @@ async function cargarSesion() {
 
 // Lista todos los chats y los pinta en la columna izquierda.
 async function listarChats() {
+    const usuarioId = estado.usuario?.id;
     const res = await get("listar_chats");
-    if (!res.ok) return;
+    if (!res.ok || usuarioId !== estado.usuario?.id) return;
+
+    if (estado.chatActivo && !res.datos.some(chat => Number(chat.id) === estado.chatActivo.id)) {
+        reiniciarPanelChat();
+    }
 
     ui.chatList.innerHTML = res.datos.length ? "" : "<div class='empty-state'><span>No hay chats todavia.</span></div>";
 
@@ -159,6 +187,7 @@ async function listarChats() {
 async function abrirChat(chat) {
     estado.chatActivo = { id: Number(chat.id), nombre: chat.nombre, correo: chat.correo };
     estado.ultimoMensajeId = null;
+    estado.firmaMensajes = "";
     ui.chatTitle.textContent = chat.nombre;
     ui.chatSubtitle.textContent = chat.correo;
     ui.messageInput.disabled = false;
@@ -174,20 +203,39 @@ async function abrirChat(chat) {
 async function leerMensajes() {
     if (!estado.chatActivo) return;
 
+    const chatId = estado.chatActivo.id;
+    const usuarioId = estado.usuario?.id;
     const estabaAbajo = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight < 90;
-    const res = await get("leer_mensajes", { conversacion_id: estado.chatActivo.id });
+    const res = await get("leer_mensajes", { conversacion_id: chatId });
+    if (!estado.chatActivo || estado.chatActivo.id !== chatId || estado.usuario?.id !== usuarioId) {
+        return;
+    }
+
     if (!res.ok) {
         alerta("error", "No se pudo leer el chat", res.mensaje);
         return;
     }
 
-    ui.messages.innerHTML = "";
     if (!res.datos.length) {
         ui.messages.innerHTML = "<div class='empty-state'><strong>Empieza la conversacion</strong><span>El primer mensaje aparecera aqui.</span></div>";
         estado.ultimoMensajeId = null;
+        estado.firmaMensajes = "";
         return;
     }
 
+    const firma = res.datos.map(mensaje => [
+        mensaje.id,
+        mensaje.contenido,
+        mensaje.archivo_nombre,
+        mensaje.archivo_tamano,
+        mensaje.actualizado_en || mensaje.creado_en
+    ].join("|")).join("::");
+
+    if (firma === estado.firmaMensajes) {
+        return;
+    }
+
+    ui.messages.innerHTML = "";
     res.datos.forEach(mensaje => pintarMensaje(mensaje));
     const ultimo = Number(res.datos[res.datos.length - 1].id);
 
@@ -196,6 +244,7 @@ async function leerMensajes() {
     }
 
     estado.ultimoMensajeId = ultimo;
+    estado.firmaMensajes = firma;
 }
 
 // Pinta cada mensaje y agrega acciones de editar/eliminar cuando pertenece al usuario actual.
@@ -557,6 +606,7 @@ ui.loginForm.addEventListener("submit", async evento => {
     }
 
     estado.usuario = res.datos;
+    reiniciarPanelChat();
     pintarSesion();
     await listarChats();
     iniciarActualizacion();
@@ -574,6 +624,7 @@ ui.registerForm.addEventListener("submit", async evento => {
     }
 
     estado.usuario = res.datos;
+    reiniciarPanelChat();
     pintarSesion();
     await listarChats();
     iniciarActualizacion();
@@ -583,10 +634,8 @@ ui.registerForm.addEventListener("submit", async evento => {
 ui.logoutBtn.addEventListener("click", async () => {
     await post("logout");
     estado.usuario = null;
-    estado.chatActivo = null;
-    estado.ultimoMensajeId = null;
     clearInterval(estado.intervalo);
-    limpiarAdjunto();
+    reiniciarPanelChat();
     pintarSesion();
 });
 

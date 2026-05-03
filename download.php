@@ -19,8 +19,10 @@ $mensajeId = (int) ($_GET["mensaje_id"] ?? 0);
 $stmt = $conn->prepare("SELECT m.archivo_nombre, m.archivo_ruta, m.archivo_mime
     FROM mensajes m
     INNER JOIN conversaciones c ON c.id = m.conversacion_id
-    WHERE m.id = ? AND (c.usuario_uno_id = ? OR c.usuario_dos_id = ?)");
-$stmt->bind_param("iii", $mensajeId, $usuarioId, $usuarioId);
+    LEFT JOIN hidden_conversations co ON co.conversacion_id = c.id AND co.usuario_id = ?
+    WHERE m.id = ? AND (c.usuario_uno_id = ? OR c.usuario_dos_id = ?)
+    AND (co.id IS NULL OR (co.reactivado_en IS NOT NULL AND m.id > COALESCE(co.visible_desde_mensaje_id, 0)))");
+$stmt->bind_param("iiii", $usuarioId, $mensajeId, $usuarioId, $usuarioId);
 $stmt->execute();
 $archivo = $stmt->get_result()->fetch_assoc();
 

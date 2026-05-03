@@ -437,7 +437,7 @@ button {
 
 /* Burbuja de mensaje recibida o enviada. */
 .message {
-    max-width: min(620px, 78%);
+    max-width: min(720px, 78%);
     display: grid;
     gap: 6px;
 }
@@ -619,12 +619,13 @@ button {
 
 /* Presenta imagenes, videos, audios y archivos dentro del historial. */
 .attachment-card {
-    width: min(360px, 100%);
+    width: min(486px, 100%);
     border: 1px solid var(--line);
     border-radius: 8px;
     overflow: hidden;
     background: var(--panel);
     color: var(--text);
+    contain: layout paint;
 }
 
 .message.own .attachment-card {
@@ -635,9 +636,18 @@ button {
 .attachment-card video {
     display: block;
     width: 100%;
-    max-height: 320px;
-    object-fit: cover;
     background: #000000;
+}
+
+.attachment-card.imagen img {
+    height: auto;
+    max-height: 420px;
+    object-fit: contain;
+}
+
+.attachment-card.video video {
+    height: 274px;
+    object-fit: contain;
 }
 
 .attachment-card audio {
@@ -696,6 +706,10 @@ button {
 
     .message {
         max-width: 88%;
+    }
+
+    .attachment-card.video video {
+        height: 210px;
     }
 
     .selected-file {

@@ -46,13 +46,46 @@ function maximoAdjunto()
     return 1024 * 1024 * 1024;
 }
 
-// Comprueba si el usuario actual pertenece a una conversacion antes de leer o escribir.
+// Comprueba si el usuario actual pertenece a una conversacion visible o reiniciada.
 function validarAccesoChat($conn, $chatId, $usuarioId)
+{
+    $stmt = $conn->prepare("SELECT c.id
+        FROM conversaciones c
+        LEFT JOIN hidden_conversations co ON co.conversacion_id = c.id AND co.usuario_id = ?
+        WHERE c.id = ? AND (c.usuario_uno_id = ? OR c.usuario_dos_id = ?)
+        AND (co.id IS NULL OR co.reactivado_en IS NOT NULL)");
+    $stmt->bind_param("iiii", $usuarioId, $chatId, $usuarioId, $usuarioId);
+    $stmt->execute();
+    return (bool) $stmt->get_result()->fetch_assoc();
+}
+
+// Comprueba pertenencia al chat aunque el usuario lo haya ocultado de su lista.
+function perteneceAlChat($conn, $chatId, $usuarioId)
 {
     $stmt = $conn->prepare("SELECT id FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?)");
     $stmt->bind_param("iii", $chatId, $usuarioId, $usuarioId);
     $stmt->execute();
     return (bool) $stmt->get_result()->fetch_assoc();
+}
+
+// Reactiva un chat para un usuario marcando desde cuando inicia su nuevo historial local.
+function mostrarChatParaUsuario($conn, $chatId, $usuarioId)
+{
+    $stmt = $conn->prepare("UPDATE hidden_conversations
+        SET reactivado_en = CURRENT_TIMESTAMP,
+            visible_desde_mensaje_id = (SELECT COALESCE(MAX(m.id), 0) FROM mensajes m WHERE m.conversacion_id = ?)
+        WHERE conversacion_id = ? AND usuario_id = ?");
+    $stmt->bind_param("iii", $chatId, $chatId, $usuarioId);
+    $stmt->execute();
+}
+
+// Devuelve los participantes de una conversacion para reactivar el chat cuando llega un mensaje nuevo.
+function participantesChat($conn, $chatId)
+{
+    $stmt = $conn->prepare("SELECT usuario_uno_id, usuario_dos_id FROM conversaciones WHERE id = ?");
+    $stmt->bind_param("i", $chatId);
+    $stmt->execute();
+    return $stmt->get_result()->fetch_assoc();
 }
 
 // Convierte el tipo MIME en una categoria simple para decidir la previsualizacion.
@@ -226,6 +259,7 @@ if ($accion === "crear_chat") {
     $stmt->bind_param("ii", $u1, $u2);
     $stmt->execute();
     $chat = $stmt->get_result()->fetch_assoc();
+    mostrarChatParaUsuario($conn, (int) $chat["id"], $actual);
 
     responder(true, "Chat listo.", ["conversacion_id" => (int) $chat["id"]]);
 }
@@ -241,17 +275,25 @@ if ($accion === "listar_chats") {
                 WHEN m.contenido IS NOT NULL AND m.contenido <> '' THEN m.contenido
                 WHEN m.archivo_nombre IS NOT NULL THEN CONCAT('[Adjunto] ', m.archivo_nombre)
                 ELSE 'Sin mensajes aun'
-            END FROM mensajes m WHERE m.conversacion_id = c.id ORDER BY m.creado_en DESC LIMIT 1), 'Sin mensajes aun') AS ultimo_mensaje,
-            COALESCE((SELECT creado_en FROM mensajes m WHERE m.conversacion_id = c.id ORDER BY m.creado_en DESC LIMIT 1), c.creado_en) AS fecha,
-            (SELECT COUNT(*) FROM mensajes m WHERE m.conversacion_id = c.id AND m.remitente_id <> ? AND m.leido = 0) AS no_leidos
+            END FROM mensajes m
+            WHERE m.conversacion_id = c.id AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
+            ORDER BY m.creado_en DESC, m.id DESC LIMIT 1), 'Sin mensajes aun') AS ultimo_mensaje,
+            COALESCE((SELECT creado_en FROM mensajes m
+            WHERE m.conversacion_id = c.id AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
+            ORDER BY m.creado_en DESC, m.id DESC LIMIT 1), COALESCE(co.reactivado_en, c.creado_en)) AS fecha,
+            (SELECT COUNT(*) FROM mensajes m
+            WHERE m.conversacion_id = c.id AND m.remitente_id <> ? AND m.leido = 0
+            AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))) AS no_leidos
         FROM conversaciones c
         INNER JOIN usuarios_chat u1 ON u1.id = c.usuario_uno_id
         INNER JOIN usuarios_chat u2 ON u2.id = c.usuario_dos_id
-        WHERE c.usuario_uno_id = ? OR c.usuario_dos_id = ?
+        LEFT JOIN hidden_conversations co ON co.conversacion_id = c.id AND co.usuario_id = ?
+        WHERE (c.usuario_uno_id = ? OR c.usuario_dos_id = ?)
+        AND (co.id IS NULL OR co.reactivado_en IS NOT NULL)
         ORDER BY fecha DESC";
 
     $stmt = $conn->prepare($sql);
-    $stmt->bind_param("iiiii", $actual, $actual, $actual, $actual, $actual);
+    $stmt->bind_param("iiiiii", $actual, $actual, $actual, $actual, $actual, $actual);
     $stmt->execute();
     responder(true, "", $stmt->get_result()->fetch_all(MYSQLI_ASSOC));
 }
@@ -265,18 +307,23 @@ if ($accion === "leer_mensajes") {
         responder(false, "No tienes acceso a este chat.");
     }
 
-    $stmt = $conn->prepare("UPDATE mensajes SET leido = 1 WHERE conversacion_id = ? AND remitente_id <> ?");
-    $stmt->bind_param("ii", $chatId, $actual);
+    $stmt = $conn->prepare("UPDATE mensajes m
+        LEFT JOIN hidden_conversations co ON co.conversacion_id = m.conversacion_id AND co.usuario_id = ?
+        SET m.leido = 1
+        WHERE m.conversacion_id = ? AND m.remitente_id <> ?
+        AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))");
+    $stmt->bind_param("iii", $actual, $chatId, $actual);
     $stmt->execute();
 
-    $stmt = $conn->prepare("SELECT m.id, m.contenido, m.remitente_id, m.creado_en,
+    $stmt = $conn->prepare("SELECT m.id, m.contenido, m.remitente_id, m.creado_en, m.actualizado_en,
             m.archivo_nombre, m.archivo_mime, m.archivo_tipo, m.archivo_tamano,
             u.nombre, u.correo
         FROM mensajes m
         INNER JOIN usuarios_chat u ON u.id = m.remitente_id
-        WHERE m.conversacion_id = ?
+        LEFT JOIN hidden_conversations co ON co.conversacion_id = m.conversacion_id AND co.usuario_id = ?
+        WHERE m.conversacion_id = ? AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
         ORDER BY m.creado_en ASC");
-    $stmt->bind_param("i", $chatId);
+    $stmt->bind_param("ii", $actual, $chatId);
     $stmt->execute();
     responder(true, "", $stmt->get_result()->fetch_all(MYSQLI_ASSOC));
 }
@@ -355,17 +402,25 @@ if ($accion === "eliminar_mensaje") {
     responder($stmt->affected_rows > 0, $stmt->affected_rows > 0 ? "Mensaje eliminado." : "Solo puedes eliminar tus propios mensajes.");
 }
 
-// Elimina una conversacion completa para ambos participantes.
+// Oculta una conversacion solo para el usuario actual sin borrarla para la otra cuenta.
 if ($accion === "eliminar_chat") {
     $actual = usuarioActual();
     $chatId = (int) ($_POST["conversacion_id"] ?? 0);
 
-    eliminarArchivosFisicos($conn, "conversacion_id = ? AND conversacion_id IN (SELECT id FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?))", "iiii", $chatId, $chatId, $actual, $actual);
+    if (!perteneceAlChat($conn, $chatId, $actual)) {
+        responder(false, "No tienes acceso a este chat.");
+    }
 
-    $stmt = $conn->prepare("DELETE FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?)");
-    $stmt->bind_param("iii", $chatId, $actual, $actual);
+    $stmt = $conn->prepare("INSERT INTO hidden_conversations
+        (conversacion_id, usuario_id, ocultado_en, reactivado_en, visible_desde_mensaje_id)
+        VALUES (?, ?, CURRENT_TIMESTAMP, NULL, (SELECT COALESCE(MAX(m.id), 0) FROM mensajes m WHERE m.conversacion_id = ?))
+        ON DUPLICATE KEY UPDATE
+            ocultado_en = CURRENT_TIMESTAMP,
+            reactivado_en = NULL,
+            visible_desde_mensaje_id = (SELECT COALESCE(MAX(m2.id), 0) FROM mensajes m2 WHERE m2.conversacion_id = ?)");
+    $stmt->bind_param("iiii", $chatId, $actual, $chatId, $chatId);
     $stmt->execute();
-    responder($stmt->affected_rows > 0, $stmt->affected_rows > 0 ? "Chat eliminado." : "No se pudo eliminar el chat.");
+    responder(true, "Chat eliminado de tu cuenta.");
 }
 
 // Responde cuando la accion no coincide con ninguna operacion disponible.
