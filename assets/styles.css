@@ -659,7 +659,7 @@ button {
 .file-icon {
     display: grid;
     place-items: center;
-    min-height: 110px;
+    min-height: 150px;
     background: var(--panel-strong);
     color: var(--muted);
     font-weight: 800;
@@ -725,3 +725,4 @@ button {
         grid-column: 1 / -1;
     }
 }
+

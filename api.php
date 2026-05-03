@@ -269,31 +269,41 @@ if ($accion === "listar_chats") {
     $actual = usuarioActual();
 
     $sql = "SELECT c.id,
+            CASE WHEN c.usuario_uno_id = ? THEN u2.id ELSE u1.id END AS usuario_id,
             CASE WHEN c.usuario_uno_id = ? THEN u2.nombre ELSE u1.nombre END AS nombre,
             CASE WHEN c.usuario_uno_id = ? THEN u2.correo ELSE u1.correo END AS correo,
-            COALESCE((SELECT CASE
-                WHEN m.contenido IS NOT NULL AND m.contenido <> '' THEN m.contenido
-                WHEN m.archivo_nombre IS NOT NULL THEN CONCAT('[Adjunto] ', m.archivo_nombre)
-                ELSE 'Sin mensajes aun'
-            END FROM mensajes m
-            WHERE m.conversacion_id = c.id AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
-            ORDER BY m.creado_en DESC, m.id DESC LIMIT 1), 'Sin mensajes aun') AS ultimo_mensaje,
-            COALESCE((SELECT creado_en FROM mensajes m
-            WHERE m.conversacion_id = c.id AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
-            ORDER BY m.creado_en DESC, m.id DESC LIMIT 1), COALESCE(co.reactivado_en, c.creado_en)) AS fecha,
-            (SELECT COUNT(*) FROM mensajes m
-            WHERE m.conversacion_id = c.id AND m.remitente_id <> ? AND m.leido = 0
-            AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))) AS no_leidos
+            CASE WHEN co.id IS NOT NULL AND co.reactivado_en IS NULL THEN 1 ELSE 0 END AS borrado_local,
+            CASE
+                WHEN co.id IS NOT NULL AND co.reactivado_en IS NULL THEN 'Chat eliminado. Toca para iniciar de nuevo.'
+                ELSE COALESCE((SELECT CASE
+                    WHEN m.contenido IS NOT NULL AND m.contenido <> '' THEN m.contenido
+                    WHEN m.archivo_nombre IS NOT NULL THEN CONCAT('[Adjunto] ', m.archivo_nombre)
+                    ELSE 'Sin mensajes aun'
+                END FROM mensajes m
+                WHERE m.conversacion_id = c.id AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
+                ORDER BY m.creado_en DESC, m.id DESC LIMIT 1), 'Sin mensajes aun')
+            END AS ultimo_mensaje,
+            CASE
+                WHEN co.id IS NOT NULL AND co.reactivado_en IS NULL THEN co.ocultado_en
+                ELSE COALESCE((SELECT creado_en FROM mensajes m
+                    WHERE m.conversacion_id = c.id AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0))
+                    ORDER BY m.creado_en DESC, m.id DESC LIMIT 1), COALESCE(co.reactivado_en, c.creado_en))
+            END AS fecha,
+            CASE
+                WHEN co.id IS NOT NULL AND co.reactivado_en IS NULL THEN 0
+                ELSE (SELECT COUNT(*) FROM mensajes m
+                    WHERE m.conversacion_id = c.id AND m.remitente_id <> ? AND m.leido = 0
+                    AND (co.id IS NULL OR m.id > COALESCE(co.visible_desde_mensaje_id, 0)))
+            END AS no_leidos
         FROM conversaciones c
         INNER JOIN usuarios_chat u1 ON u1.id = c.usuario_uno_id
         INNER JOIN usuarios_chat u2 ON u2.id = c.usuario_dos_id
         LEFT JOIN hidden_conversations co ON co.conversacion_id = c.id AND co.usuario_id = ?
-        WHERE (c.usuario_uno_id = ? OR c.usuario_dos_id = ?)
-        AND (co.id IS NULL OR co.reactivado_en IS NOT NULL)
+        WHERE c.usuario_uno_id = ? OR c.usuario_dos_id = ?
         ORDER BY fecha DESC";
 
     $stmt = $conn->prepare($sql);
-    $stmt->bind_param("iiiiii", $actual, $actual, $actual, $actual, $actual, $actual);
+    $stmt->bind_param("iiiiiii", $actual, $actual, $actual, $actual, $actual, $actual, $actual);
     $stmt->execute();
     responder(true, "", $stmt->get_result()->fetch_all(MYSQLI_ASSOC));
 }
@@ -316,7 +326,7 @@ if ($accion === "leer_mensajes") {
     $stmt->execute();
 
     $stmt = $conn->prepare("SELECT m.id, m.contenido, m.remitente_id, m.creado_en, m.actualizado_en,
-            m.archivo_nombre, m.archivo_mime, m.archivo_tipo, m.archivo_tamano,
+            m.archivo_nombre, m.archivo_ruta, m.archivo_mime, m.archivo_tipo, m.archivo_tamano,
             u.nombre, u.correo
         FROM mensajes m
         INNER JOIN usuarios_chat u ON u.id = m.remitente_id
@@ -426,3 +436,5 @@ if ($accion === "eliminar_chat") {
 // Responde cuando la accion no coincide con ninguna operacion disponible.
 responder(false, "Accion no valida.");
 ?>
+
+

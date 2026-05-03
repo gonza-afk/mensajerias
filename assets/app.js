@@ -41,29 +41,57 @@ const ui = {
 // Aplica el tema guardado antes de iniciar cualquier otra interaccion.
 document.body.classList.toggle("dark", estado.tema === "oscuro");
 
-// Envia peticiones POST al backend y devuelve la respuesta JSON.
-async function post(accion, datos = {}) {
-    const cuerpo = new FormData();
-    cuerpo.append("accion", accion);
-    Object.entries(datos).forEach(([clave, valor]) => cuerpo.append(clave, valor));
+// Convierte respuestas del backend en JSON y muestra errores claros si PHP o MySQL fallan.
+async function leerJsonSeguro(respuesta) {
+    const texto = await respuesta.text();
 
-    const respuesta = await fetch("api.php", { method: "POST", body: cuerpo });
-    return respuesta.json();
+    try {
+        return JSON.parse(texto);
+    } catch (error) {
+        const detalle = texto.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+        return {
+            ok: false,
+            mensaje: detalle || "El servidor no devolvio una respuesta valida. Verifica que Apache y MySQL esten activos."
+        };
+    }
+}
+
+// Envia peticiones POST al backend y devuelve una respuesta controlada.
+async function post(accion, datos = {}) {
+    try {
+        const cuerpo = new FormData();
+        cuerpo.append("accion", accion);
+        Object.entries(datos).forEach(([clave, valor]) => cuerpo.append(clave, valor));
+
+        const respuesta = await fetch("api.php", { method: "POST", body: cuerpo });
+        return leerJsonSeguro(respuesta);
+    } catch (error) {
+        return { ok: false, mensaje: "No se pudo conectar con el servidor. Verifica Apache y MySQL." };
+    }
 }
 
 // Envia peticiones GET al backend para lecturas simples.
 async function get(accion, params = {}) {
-    const url = new URL("api.php", window.location.href);
-    url.searchParams.set("accion", accion);
-    Object.entries(params).forEach(([clave, valor]) => url.searchParams.set(clave, valor));
+    try {
+        const url = new URL("api.php", window.location.href);
+        url.searchParams.set("accion", accion);
+        Object.entries(params).forEach(([clave, valor]) => url.searchParams.set(clave, valor));
 
-    const respuesta = await fetch(url);
-    return respuesta.json();
+        const respuesta = await fetch(url);
+        return leerJsonSeguro(respuesta);
+    } catch (error) {
+        return { ok: false, mensaje: "No se pudo conectar con el servidor. Verifica Apache y MySQL." };
+    }
 }
 
 // Muestra alertas bonitas con SweetAlert2.
 function alerta(icono, titulo, texto = "") {
-    return Swal.fire({ icon: icono, title: titulo, text: texto, confirmButtonColor: "#2563eb" });
+    if (window.Swal) {
+        return Swal.fire({ icon: icono, title: titulo, text: texto, confirmButtonColor: "#2563eb" });
+    }
+
+    window.alert(`${titulo}${texto ? ": " + texto : ""}`);
+    return Promise.resolve();
 }
 
 // Evita inyecciones HTML al pintar datos recibidos de la base de datos.
@@ -144,6 +172,15 @@ function reiniciarPanelChat() {
 // Carga la sesion actual al abrir la pagina.
 async function cargarSesion() {
     const res = await get("sesion");
+
+    if (!res.ok || !res.datos) {
+        estado.usuario = null;
+        reiniciarPanelChat();
+        pintarSesion();
+        if (res.mensaje) alerta("error", "No se pudo conectar", res.mensaje);
+        return;
+    }
+
     estado.usuario = res.datos.autenticado ? res.datos : null;
     reiniciarPanelChat();
     pintarSesion();
@@ -176,9 +213,9 @@ async function listarChats() {
                 <strong>${escapar(chat.nombre)}</strong>
                 <span>${escapar(chat.ultimo_mensaje)}</span>
             </span>
-            ${Number(chat.no_leidos) > 0 ? `<span class="badge">${chat.no_leidos}</span>` : "<span class='chat-meta'>Chat</span>"}
+            ${Number(chat.no_leidos) > 0 ? `<span class="badge">${chat.no_leidos}</span>` : Number(chat.borrado_local) === 1 ? "<span class='chat-meta'>Contacto</span>" : "<span class='chat-meta'>Chat</span>"}
         `;
-        boton.addEventListener("click", () => abrirChat(chat));
+        boton.addEventListener("click", () => Number(chat.borrado_local) === 1 ? crearChat(chat.usuario_id) : abrirChat(chat));
         ui.chatList.appendChild(boton);
     });
 }
@@ -293,37 +330,57 @@ function pintarMensaje(mensaje) {
     ui.messages.appendChild(fila);
 }
 
+// Detecta el tipo visual usando MIME y extension para cubrir archivos antiguos.
+function tipoVisualAdjunto(mensaje) {
+    const mime = (mensaje.archivo_mime || "").toLowerCase();
+    const nombre = (mensaje.archivo_nombre || "").toLowerCase();
+
+    if (mime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(nombre)) return "imagen";
+    if (mime.startsWith("video/") || /\.(mp4|webm|ogg|mov|m4v)$/.test(nombre)) return "video";
+    if (mime.startsWith("audio/") || /\.(mp3|wav|ogg|m4a|aac)$/.test(nombre)) return "audio";
+    return "archivo";
+}
+
+// Crea un bloque de respaldo cuando la miniatura no puede cargarse.
+function crearFallbackAdjunto(texto = "Vista previa no disponible") {
+    const icono = document.createElement("span");
+    icono.className = "file-icon";
+    icono.textContent = texto;
+    return icono;
+}
+
 // Construye la previsualizacion del adjunto dentro del historial del chat.
 function crearVistaAdjunto(mensaje) {
     const tarjeta = document.createElement("div");
-    const urlPreview = `download.php?mensaje_id=${encodeURIComponent(mensaje.id)}&preview=1`;
+    const urlDirecta = mensaje.archivo_ruta || "";
+    const urlPreview = urlDirecta || `download.php?mensaje_id=${encodeURIComponent(mensaje.id)}&preview=1`;
     const urlDescarga = `download.php?mensaje_id=${encodeURIComponent(mensaje.id)}`;
-    const tipo = mensaje.archivo_tipo || "archivo";
+    const tipo = tipoVisualAdjunto(mensaje);
 
     tarjeta.className = `attachment-card ${tipo}`;
 
     if (tipo === "imagen") {
         const imagen = document.createElement("img");
         imagen.src = urlPreview;
-        imagen.alt = mensaje.archivo_nombre;
+        imagen.alt = "";
         imagen.loading = "lazy";
+        imagen.addEventListener("error", () => imagen.replaceWith(crearFallbackAdjunto()));
         tarjeta.appendChild(imagen);
     } else if (tipo === "video") {
         const video = document.createElement("video");
         video.src = urlPreview;
         video.controls = true;
         video.preload = "metadata";
+        video.addEventListener("error", () => video.replaceWith(crearFallbackAdjunto()));
         tarjeta.appendChild(video);
     } else if (tipo === "audio") {
         const audio = document.createElement("audio");
         audio.src = urlPreview;
         audio.controls = true;
+        audio.addEventListener("error", () => audio.replaceWith(crearFallbackAdjunto()));
         tarjeta.appendChild(audio);
     } else {
-        const icono = document.createElement("span");
-        icono.className = "file-icon";
-        icono.textContent = "FILE";
-        tarjeta.appendChild(icono);
+        tarjeta.appendChild(crearFallbackAdjunto("FILE"));
     }
 
     const detalle = document.createElement("div");
@@ -650,3 +707,9 @@ ui.messages.addEventListener("click", evento => {
 
 // Arranca la aplicacion cargando la sesion actual.
 cargarSesion();
+
+
+
+
+
+
