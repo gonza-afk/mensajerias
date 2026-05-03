@@ -103,10 +103,15 @@ session_start();
                     </div>
                 </div>
 
-                <form class="composer" id="messageForm">
-                    <input id="messageInput" type="text" placeholder="Escribe un mensaje..." autocomplete="off" disabled>
-                    <button type="submit" disabled id="sendBtn">Enviar</button>
-                </form>
+                <footer class="composer-panel">
+                    <div class="attachment-preview hidden" id="attachmentPreview"></div>
+                    <form class="composer" id="messageForm">
+                        <input class="file-input" id="fileInput" type="file" accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,.rar,.7z,audio/*">
+                        <button class="attach-btn" id="attachBtn" type="button" title="Adjuntar archivo" disabled>+</button>
+                        <input id="messageInput" type="text" placeholder="Escribe un mensaje..." autocomplete="off" disabled>
+                        <button type="submit" disabled id="sendBtn">Enviar</button>
+                    </form>
+                </footer>
             </section>
         </section>
     </main>

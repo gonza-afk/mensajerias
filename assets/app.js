@@ -3,6 +3,8 @@ const estado = {
     usuario: null,
     chatActivo: null,
     intervalo: null,
+    adjuntoUrl: null,
+    ultimoMensajeId: null,
     tema: localStorage.getItem("temaMensajeria") || "claro"
 };
 
@@ -28,6 +30,9 @@ const ui = {
     messages: document.getElementById("messages"),
     messageForm: document.getElementById("messageForm"),
     messageInput: document.getElementById("messageInput"),
+    fileInput: document.getElementById("fileInput"),
+    attachBtn: document.getElementById("attachBtn"),
+    attachmentPreview: document.getElementById("attachmentPreview"),
     sendBtn: document.getElementById("sendBtn"),
     deleteChatBtn: document.getElementById("deleteChatBtn")
 };
@@ -70,6 +75,26 @@ function escapar(texto) {
 // Obtiene la inicial visible de un nombre o correo.
 function inicial(valor) {
     return (valor || "U").trim().charAt(0).toUpperCase();
+}
+
+// Devuelve el limite maximo de adjuntos permitido por el sistema: 1GB.
+function maximoAdjunto() {
+    return 1024 * 1024 * 1024;
+}
+
+// Convierte bytes en una medida corta y legible para el usuario.
+function formatoTamano(bytes) {
+    if (!bytes) return "";
+    const unidades = ["B", "KB", "MB", "GB"];
+    let valor = Number(bytes);
+    let indice = 0;
+
+    while (valor >= 1024 && indice < unidades.length - 1) {
+        valor /= 1024;
+        indice++;
+    }
+
+    return `${valor.toFixed(valor >= 10 || indice === 0 ? 0 : 1)} ${unidades[indice]}`;
 }
 
 // Cambia entre formularios de inicio de sesion y registro.
@@ -133,10 +158,12 @@ async function listarChats() {
 // Abre una conversacion, activa el formulario y carga su historial.
 async function abrirChat(chat) {
     estado.chatActivo = { id: Number(chat.id), nombre: chat.nombre, correo: chat.correo };
+    estado.ultimoMensajeId = null;
     ui.chatTitle.textContent = chat.nombre;
     ui.chatSubtitle.textContent = chat.correo;
     ui.messageInput.disabled = false;
     ui.sendBtn.disabled = false;
+    ui.attachBtn.disabled = false;
     ui.deleteChatBtn.classList.remove("hidden");
     await listarChats();
     await leerMensajes();
@@ -147,6 +174,7 @@ async function abrirChat(chat) {
 async function leerMensajes() {
     if (!estado.chatActivo) return;
 
+    const estabaAbajo = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight < 90;
     const res = await get("leer_mensajes", { conversacion_id: estado.chatActivo.id });
     if (!res.ok) {
         alerta("error", "No se pudo leer el chat", res.mensaje);
@@ -156,22 +184,43 @@ async function leerMensajes() {
     ui.messages.innerHTML = "";
     if (!res.datos.length) {
         ui.messages.innerHTML = "<div class='empty-state'><strong>Empieza la conversacion</strong><span>El primer mensaje aparecera aqui.</span></div>";
+        estado.ultimoMensajeId = null;
         return;
     }
 
     res.datos.forEach(mensaje => pintarMensaje(mensaje));
-    ui.messages.scrollTop = ui.messages.scrollHeight;
+    const ultimo = Number(res.datos[res.datos.length - 1].id);
+
+    if (estado.ultimoMensajeId === null || estabaAbajo) {
+        ui.messages.scrollTop = ui.messages.scrollHeight;
+    }
+
+    estado.ultimoMensajeId = ultimo;
 }
 
 // Pinta cada mensaje y agrega acciones de editar/eliminar cuando pertenece al usuario actual.
 function pintarMensaje(mensaje) {
     const propio = Number(mensaje.remitente_id) === Number(estado.usuario.id);
     const fila = document.createElement("article");
+    const tieneTexto = Boolean((mensaje.contenido || "").trim());
+    const tieneArchivo = Boolean(mensaje.archivo_nombre);
     fila.className = `message ${propio ? "own" : "other"}`;
-    fila.innerHTML = `
-        <div class="bubble">${escapar(mensaje.contenido)}</div>
-        <div class="message-meta">${propio ? "Tu" : escapar(mensaje.nombre)} · ${escapar(mensaje.creado_en)}</div>
-    `;
+
+    if (tieneTexto) {
+        const burbuja = document.createElement("div");
+        burbuja.className = "bubble";
+        burbuja.innerHTML = escapar(mensaje.contenido);
+        fila.appendChild(burbuja);
+    }
+
+    if (tieneArchivo) {
+        fila.appendChild(crearVistaAdjunto(mensaje));
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "message-meta";
+    meta.textContent = `${propio ? "Tu" : mensaje.nombre} - ${mensaje.creado_en}`;
+    fila.appendChild(meta);
 
     if (propio) {
         const acciones = document.createElement("div");
@@ -193,6 +242,55 @@ function pintarMensaje(mensaje) {
     }
 
     ui.messages.appendChild(fila);
+}
+
+// Construye la previsualizacion del adjunto dentro del historial del chat.
+function crearVistaAdjunto(mensaje) {
+    const tarjeta = document.createElement("div");
+    const urlPreview = `download.php?mensaje_id=${encodeURIComponent(mensaje.id)}&preview=1`;
+    const urlDescarga = `download.php?mensaje_id=${encodeURIComponent(mensaje.id)}`;
+    const tipo = mensaje.archivo_tipo || "archivo";
+
+    tarjeta.className = `attachment-card ${tipo}`;
+
+    if (tipo === "imagen") {
+        const imagen = document.createElement("img");
+        imagen.src = urlPreview;
+        imagen.alt = mensaje.archivo_nombre;
+        imagen.loading = "lazy";
+        tarjeta.appendChild(imagen);
+    } else if (tipo === "video") {
+        const video = document.createElement("video");
+        video.src = urlPreview;
+        video.controls = true;
+        video.preload = "metadata";
+        tarjeta.appendChild(video);
+    } else if (tipo === "audio") {
+        const audio = document.createElement("audio");
+        audio.src = urlPreview;
+        audio.controls = true;
+        tarjeta.appendChild(audio);
+    } else {
+        const icono = document.createElement("span");
+        icono.className = "file-icon";
+        icono.textContent = "FILE";
+        tarjeta.appendChild(icono);
+    }
+
+    const detalle = document.createElement("div");
+    const nombre = document.createElement("strong");
+    const descarga = document.createElement("a");
+
+    detalle.className = "attachment-detail";
+    nombre.textContent = mensaje.archivo_nombre;
+    descarga.href = urlDescarga;
+    descarga.textContent = `Descargar ${formatoTamano(mensaje.archivo_tamano)}`;
+    descarga.setAttribute("download", mensaje.archivo_nombre);
+
+    detalle.append(nombre, descarga);
+    tarjeta.appendChild(detalle);
+
+    return tarjeta;
 }
 
 // Busca contactos por correo y permite abrir el chat con un clic.
@@ -244,15 +342,26 @@ async function enviarMensaje(evento) {
     if (!estado.chatActivo) return;
 
     const contenido = ui.messageInput.value.trim();
-    if (!contenido) return;
+    const archivo = ui.fileInput.files[0] || null;
+    if (!contenido && !archivo) return;
 
-    const res = await post("crear_mensaje", { conversacion_id: estado.chatActivo.id, contenido });
+    if (archivo && archivo.size > maximoAdjunto()) {
+        alerta("error", "Archivo demasiado grande", "El tamano maximo permitido es 1GB.");
+        return;
+    }
+
+    ui.sendBtn.disabled = true;
+    const res = await post("crear_mensaje", { conversacion_id: estado.chatActivo.id, contenido, archivo });
+    ui.sendBtn.disabled = false;
+
     if (!res.ok) {
         alerta("error", "No se envio el mensaje", res.mensaje);
         return;
     }
 
     ui.messageInput.value = "";
+    limpiarAdjunto();
+    estado.ultimoMensajeId = null;
     await leerMensajes();
     await listarChats();
 }
@@ -317,13 +426,87 @@ async function eliminarChat() {
     const res = await post("eliminar_chat", { conversacion_id: estado.chatActivo.id });
     await alerta(res.ok ? "success" : "error", res.mensaje);
     estado.chatActivo = null;
+    estado.ultimoMensajeId = null;
     ui.chatTitle.textContent = "Selecciona un chat";
     ui.chatSubtitle.textContent = "Abre una conversacion para ver el historial.";
     ui.messages.innerHTML = "<div class='empty-state'><strong>Sin chat activo</strong><span>Busca un correo o selecciona una conversacion existente.</span></div>";
     ui.messageInput.disabled = true;
     ui.sendBtn.disabled = true;
+    ui.attachBtn.disabled = true;
+    limpiarAdjunto();
     ui.deleteChatBtn.classList.add("hidden");
     await listarChats();
+}
+
+// Abre el selector nativo para escoger archivos del dispositivo local.
+function seleccionarAdjunto() {
+    if (!estado.chatActivo) return;
+    ui.fileInput.click();
+}
+
+// Muestra una tarjeta compacta con el archivo seleccionado antes de enviarlo.
+function pintarAdjuntoSeleccionado() {
+    const archivo = ui.fileInput.files[0];
+    ui.attachmentPreview.innerHTML = "";
+
+    if (!archivo) {
+        ui.attachmentPreview.classList.add("hidden");
+        return;
+    }
+
+    if (archivo.size > maximoAdjunto()) {
+        limpiarAdjunto();
+        alerta("error", "Archivo demasiado grande", "Selecciona un archivo de 1GB o menos.");
+        return;
+    }
+
+    if (estado.adjuntoUrl) {
+        URL.revokeObjectURL(estado.adjuntoUrl);
+        estado.adjuntoUrl = null;
+    }
+
+    const encabezado = document.createElement("div");
+    const info = document.createElement("div");
+    const miniatura = document.createElement(archivo.type.startsWith("image/") ? "img" : "span");
+    const copia = document.createElement("div");
+    const quitar = document.createElement("button");
+
+    encabezado.className = "attachment-heading";
+    encabezado.innerHTML = "<strong>Adjuntar</strong><span>Adjunto listo para enviar</span>";
+
+    info.className = "selected-file";
+    copia.className = "selected-file-copy";
+    copia.innerHTML = `<strong>${escapar(archivo.name)}</strong><span>${archivo.type.startsWith("image/") ? "Imagen seleccionada" : archivo.type.startsWith("video/") ? "Video seleccionado" : "Archivo seleccionado"} - ${formatoTamano(archivo.size)}</span>`;
+
+    if (archivo.type.startsWith("image/")) {
+        estado.adjuntoUrl = URL.createObjectURL(archivo);
+        miniatura.className = "selected-thumb";
+        miniatura.src = estado.adjuntoUrl;
+        miniatura.alt = archivo.name;
+    } else {
+        miniatura.className = "selected-thumb";
+        miniatura.textContent = archivo.type.startsWith("video/") ? "VIDEO" : "FILE";
+    }
+
+    quitar.type = "button";
+    quitar.textContent = "Quitar";
+    quitar.addEventListener("click", limpiarAdjunto);
+
+    info.append(miniatura, copia, quitar);
+    ui.attachmentPreview.append(encabezado, info);
+    ui.attachmentPreview.classList.remove("hidden");
+}
+
+// Limpia el archivo seleccionado y oculta su vista previa.
+function limpiarAdjunto() {
+    if (estado.adjuntoUrl) {
+        URL.revokeObjectURL(estado.adjuntoUrl);
+        estado.adjuntoUrl = null;
+    }
+
+    ui.fileInput.value = "";
+    ui.attachmentPreview.innerHTML = "";
+    ui.attachmentPreview.classList.add("hidden");
 }
 
 // Mantiene el flujo de mensajes en tiempo casi real mediante consultas periodicas.
@@ -351,6 +534,8 @@ ui.themeBtn.addEventListener("click", alternarTema);
 ui.searchBtn.addEventListener("click", buscarUsuarios);
 ui.messageForm.addEventListener("submit", enviarMensaje);
 ui.deleteChatBtn.addEventListener("click", eliminarChat);
+ui.attachBtn.addEventListener("click", seleccionarAdjunto);
+ui.fileInput.addEventListener("change", pintarAdjuntoSeleccionado);
 
 // Permite buscar contactos presionando Enter en el campo de correo.
 ui.emailSearch.addEventListener("keydown", evento => {
@@ -399,7 +584,9 @@ ui.logoutBtn.addEventListener("click", async () => {
     await post("logout");
     estado.usuario = null;
     estado.chatActivo = null;
+    estado.ultimoMensajeId = null;
     clearInterval(estado.intervalo);
+    limpiarAdjunto();
     pintarSesion();
 });
 

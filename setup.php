@@ -52,7 +52,12 @@ $consultas = [
         id INT AUTO_INCREMENT PRIMARY KEY,
         conversacion_id INT NOT NULL,
         remitente_id INT NOT NULL,
-        contenido TEXT NOT NULL,
+        `contenido` TEXT NULL,
+        archivo_nombre VARCHAR(255) NULL,
+        archivo_ruta VARCHAR(255) NULL,
+        archivo_mime VARCHAR(120) NULL,
+        archivo_tipo VARCHAR(20) NULL,
+        archivo_tamano BIGINT NULL,
         leido TINYINT(1) DEFAULT 0,
         creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -66,6 +71,26 @@ foreach ($consultas as $sql) {
     if (!$conn->query($sql)) {
         die("Error creando tablas: " . $conn->error);
     }
+}
+
+// Agrega columnas de adjuntos a instalaciones antiguas sin borrar mensajes existentes.
+$migraciones = [
+    "ALTER TABLE mensajes MODIFY contenido TEXT NULL",
+    "ALTER TABLE mensajes ADD COLUMN archivo_nombre VARCHAR(255) NULL",
+    "ALTER TABLE mensajes ADD COLUMN archivo_ruta VARCHAR(255) NULL",
+    "ALTER TABLE mensajes ADD COLUMN archivo_mime VARCHAR(120) NULL",
+    "ALTER TABLE mensajes ADD COLUMN archivo_tipo VARCHAR(20) NULL",
+    "ALTER TABLE mensajes ADD COLUMN archivo_tamano BIGINT NULL"
+];
+
+// Ejecuta migraciones tolerando errores de columna existente para que setup.php sea reutilizable.
+foreach ($migraciones as $sql) {
+    $conn->query($sql);
+}
+
+// Crea la carpeta donde se guardaran imagenes, videos y archivos enviados.
+if (!is_dir("uploads")) {
+    mkdir("uploads", 0775, true);
 }
 
 // Entrega una respuesta simple para confirmar que el sistema quedo instalado.

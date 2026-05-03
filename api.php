@@ -40,6 +40,99 @@ function ordenarUsuarios($a, $b)
     return $a < $b ? [$a, $b] : [$b, $a];
 }
 
+// Define el tamano maximo permitido para adjuntos: 1GB.
+function maximoAdjunto()
+{
+    return 1024 * 1024 * 1024;
+}
+
+// Comprueba si el usuario actual pertenece a una conversacion antes de leer o escribir.
+function validarAccesoChat($conn, $chatId, $usuarioId)
+{
+    $stmt = $conn->prepare("SELECT id FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?)");
+    $stmt->bind_param("iii", $chatId, $usuarioId, $usuarioId);
+    $stmt->execute();
+    return (bool) $stmt->get_result()->fetch_assoc();
+}
+
+// Convierte el tipo MIME en una categoria simple para decidir la previsualizacion.
+function tipoArchivo($mime)
+{
+    if (str_starts_with($mime, "image/")) {
+        return "imagen";
+    }
+
+    if (str_starts_with($mime, "video/")) {
+        return "video";
+    }
+
+    if (str_starts_with($mime, "audio/")) {
+        return "audio";
+    }
+
+    return "archivo";
+}
+
+// Procesa el archivo adjunto, valida su tamano y lo guarda con un nombre unico.
+function guardarAdjunto()
+{
+    if (empty($_FILES["archivo"]) || $_FILES["archivo"]["error"] === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+
+    $archivo = $_FILES["archivo"];
+
+    if ($archivo["error"] !== UPLOAD_ERR_OK) {
+        responder(false, "No se pudo subir el archivo. Revisa el tamano permitido por PHP.");
+    }
+
+    if ($archivo["size"] > maximoAdjunto()) {
+        responder(false, "El archivo supera el limite maximo de 1GB.");
+    }
+
+    $directorio = __DIR__ . DIRECTORY_SEPARATOR . "uploads";
+    if (!is_dir($directorio) && !mkdir($directorio, 0775, true)) {
+        responder(false, "No se pudo crear la carpeta de adjuntos.");
+    }
+
+    $nombreOriginal = basename($archivo["name"]);
+    $extension = strtolower(pathinfo($nombreOriginal, PATHINFO_EXTENSION));
+    $nombreSeguro = bin2hex(random_bytes(16)) . ($extension ? "." . $extension : "");
+    $rutaFisica = $directorio . DIRECTORY_SEPARATOR . $nombreSeguro;
+    $rutaRelativa = "uploads/" . $nombreSeguro;
+    $mime = mime_content_type($archivo["tmp_name"]) ?: "application/octet-stream";
+
+    if (!move_uploaded_file($archivo["tmp_name"], $rutaFisica)) {
+        responder(false, "No se pudo guardar el archivo en el servidor.");
+    }
+
+    return [
+        "nombre" => $nombreOriginal,
+        "ruta" => $rutaRelativa,
+        "mime" => $mime,
+        "tipo" => tipoArchivo($mime),
+        "tamano" => (int) $archivo["size"]
+    ];
+}
+
+// Elimina del disco los archivos asociados a los mensajes indicados.
+function eliminarArchivosFisicos($conn, $whereSql, $tipos, ...$valores)
+{
+    $stmt = $conn->prepare("SELECT archivo_ruta FROM mensajes WHERE archivo_ruta IS NOT NULL AND " . $whereSql);
+    if ($tipos !== "") {
+        $stmt->bind_param($tipos, ...$valores);
+    }
+    $stmt->execute();
+    $archivos = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+
+    foreach ($archivos as $archivo) {
+        $ruta = __DIR__ . DIRECTORY_SEPARATOR . $archivo["archivo_ruta"];
+        if (is_file($ruta)) {
+            unlink($ruta);
+        }
+    }
+}
+
 // Registra una cuenta nueva con nombre, correo y contrasena cifrada.
 if ($accion === "registro") {
     $nombre = texto("nombre");
@@ -144,7 +237,11 @@ if ($accion === "listar_chats") {
     $sql = "SELECT c.id,
             CASE WHEN c.usuario_uno_id = ? THEN u2.nombre ELSE u1.nombre END AS nombre,
             CASE WHEN c.usuario_uno_id = ? THEN u2.correo ELSE u1.correo END AS correo,
-            COALESCE((SELECT contenido FROM mensajes m WHERE m.conversacion_id = c.id ORDER BY m.creado_en DESC LIMIT 1), 'Sin mensajes aun') AS ultimo_mensaje,
+            COALESCE((SELECT CASE
+                WHEN m.contenido IS NOT NULL AND m.contenido <> '' THEN m.contenido
+                WHEN m.archivo_nombre IS NOT NULL THEN CONCAT('[Adjunto] ', m.archivo_nombre)
+                ELSE 'Sin mensajes aun'
+            END FROM mensajes m WHERE m.conversacion_id = c.id ORDER BY m.creado_en DESC LIMIT 1), 'Sin mensajes aun') AS ultimo_mensaje,
             COALESCE((SELECT creado_en FROM mensajes m WHERE m.conversacion_id = c.id ORDER BY m.creado_en DESC LIMIT 1), c.creado_en) AS fecha,
             (SELECT COUNT(*) FROM mensajes m WHERE m.conversacion_id = c.id AND m.remitente_id <> ? AND m.leido = 0) AS no_leidos
         FROM conversaciones c
@@ -164,11 +261,7 @@ if ($accion === "leer_mensajes") {
     $actual = usuarioActual();
     $chatId = (int) ($_GET["conversacion_id"] ?? 0);
 
-    $stmt = $conn->prepare("SELECT id FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?)");
-    $stmt->bind_param("iii", $chatId, $actual, $actual);
-    $stmt->execute();
-
-    if (!$stmt->get_result()->fetch_assoc()) {
+    if (!validarAccesoChat($conn, $chatId, $actual)) {
         responder(false, "No tienes acceso a este chat.");
     }
 
@@ -176,7 +269,9 @@ if ($accion === "leer_mensajes") {
     $stmt->bind_param("ii", $chatId, $actual);
     $stmt->execute();
 
-    $stmt = $conn->prepare("SELECT m.id, m.contenido, m.remitente_id, m.creado_en, u.nombre, u.correo
+    $stmt = $conn->prepare("SELECT m.id, m.contenido, m.remitente_id, m.creado_en,
+            m.archivo_nombre, m.archivo_mime, m.archivo_tipo, m.archivo_tamano,
+            u.nombre, u.correo
         FROM mensajes m
         INNER JOIN usuarios_chat u ON u.id = m.remitente_id
         WHERE m.conversacion_id = ?
@@ -191,21 +286,29 @@ if ($accion === "crear_mensaje") {
     $actual = usuarioActual();
     $chatId = (int) ($_POST["conversacion_id"] ?? 0);
     $contenido = texto("contenido");
+    $adjunto = guardarAdjunto();
 
-    if ($contenido === "") {
-        responder(false, "Escribe un mensaje antes de enviarlo.");
+    if ($contenido === "" && !$adjunto) {
+        responder(false, "Escribe un mensaje o adjunta un archivo antes de enviarlo.");
     }
 
-    $stmt = $conn->prepare("SELECT id FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?)");
-    $stmt->bind_param("iii", $chatId, $actual, $actual);
-    $stmt->execute();
-
-    if (!$stmt->get_result()->fetch_assoc()) {
+    if (!validarAccesoChat($conn, $chatId, $actual)) {
+        if ($adjunto && is_file(__DIR__ . DIRECTORY_SEPARATOR . $adjunto["ruta"])) {
+            unlink(__DIR__ . DIRECTORY_SEPARATOR . $adjunto["ruta"]);
+        }
         responder(false, "No tienes acceso a este chat.");
     }
 
-    $stmt = $conn->prepare("INSERT INTO mensajes (conversacion_id, remitente_id, contenido) VALUES (?, ?, ?)");
-    $stmt->bind_param("iis", $chatId, $actual, $contenido);
+    $archivoNombre = $adjunto["nombre"] ?? null;
+    $archivoRuta = $adjunto["ruta"] ?? null;
+    $archivoMime = $adjunto["mime"] ?? null;
+    $archivoTipo = $adjunto["tipo"] ?? null;
+    $archivoTamano = $adjunto["tamano"] ?? null;
+
+    $stmt = $conn->prepare("INSERT INTO mensajes
+        (conversacion_id, remitente_id, contenido, archivo_nombre, archivo_ruta, archivo_mime, archivo_tipo, archivo_tamano)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    $stmt->bind_param("iisssssi", $chatId, $actual, $contenido, $archivoNombre, $archivoRuta, $archivoMime, $archivoTipo, $archivoTamano);
     $stmt->execute();
 
     $stmt = $conn->prepare("UPDATE conversaciones SET actualizado_en = CURRENT_TIMESTAMP WHERE id = ?");
@@ -220,7 +323,16 @@ if ($accion === "actualizar_mensaje") {
     $mensajeId = (int) ($_POST["mensaje_id"] ?? 0);
     $contenido = texto("contenido");
 
-    if ($contenido === "") {
+    $stmt = $conn->prepare("SELECT archivo_ruta FROM mensajes WHERE id = ? AND remitente_id = ?");
+    $stmt->bind_param("ii", $mensajeId, $actual);
+    $stmt->execute();
+    $mensaje = $stmt->get_result()->fetch_assoc();
+
+    if (!$mensaje) {
+        responder(false, "Solo puedes editar tus propios mensajes.");
+    }
+
+    if ($contenido === "" && empty($mensaje["archivo_ruta"])) {
         responder(false, "El mensaje no puede quedar vacio.");
     }
 
@@ -235,6 +347,8 @@ if ($accion === "eliminar_mensaje") {
     $actual = usuarioActual();
     $mensajeId = (int) ($_POST["mensaje_id"] ?? 0);
 
+    eliminarArchivosFisicos($conn, "id = ? AND remitente_id = ?", "ii", $mensajeId, $actual);
+
     $stmt = $conn->prepare("DELETE FROM mensajes WHERE id = ? AND remitente_id = ?");
     $stmt->bind_param("ii", $mensajeId, $actual);
     $stmt->execute();
@@ -245,6 +359,8 @@ if ($accion === "eliminar_mensaje") {
 if ($accion === "eliminar_chat") {
     $actual = usuarioActual();
     $chatId = (int) ($_POST["conversacion_id"] ?? 0);
+
+    eliminarArchivosFisicos($conn, "conversacion_id = ? AND conversacion_id IN (SELECT id FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?))", "iiii", $chatId, $chatId, $actual, $actual);
 
     $stmt = $conn->prepare("DELETE FROM conversaciones WHERE id = ? AND (usuario_uno_id = ? OR usuario_dos_id = ?)");
     $stmt->bind_param("iii", $chatId, $actual, $actual);
